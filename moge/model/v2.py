@@ -11,12 +11,37 @@ import torch.utils
 import torch.utils.checkpoint
 import torch.amp
 import torch.version
-import utils3d
 from huggingface_hub import hf_hub_download
 
 from ..utils.geometry_torch import normalized_view_plane_uv, recover_focal_shift, angle_diff_vec3
 from .utils import wrap_dinov2_attention_with_sdpa, wrap_module_with_gradient_checkpointing, unwrap_module_with_gradient_checkpointing
 from .modules import DINOv2Encoder, MLP, ConvStack
+
+
+def _intrinsics_from_focal_center(fx: torch.Tensor, fy: torch.Tensor, cx: torch.Tensor, cy: torch.Tensor) -> torch.Tensor:
+    fx, fy, cx, cy = torch.broadcast_tensors(fx, fy, cx, cy)
+    zeros, ones = torch.zeros_like(fx), torch.ones_like(fx)
+    return torch.stack([
+        fx, zeros, cx,
+        zeros, fy, cy,
+        zeros, zeros, ones,
+    ], dim=-1).unflatten(-1, (3, 3))
+
+
+def _depth_map_to_point_map(depth: torch.Tensor, intrinsics: torch.Tensor) -> torch.Tensor:
+    height, width = depth.shape[-2:]
+    dtype, device = depth.dtype, depth.device
+    u = torch.linspace(0.5 / width, 1.0 - 0.5 / width, width, dtype=dtype, device=device)
+    v = torch.linspace(0.5 / height, 1.0 - 0.5 / height, height, dtype=dtype, device=device)
+    u, v = torch.meshgrid(u, v, indexing='xy')
+
+    fx = intrinsics[..., 0, 0][..., None, None]
+    fy = intrinsics[..., 1, 1][..., None, None]
+    cx = intrinsics[..., 0, 2][..., None, None]
+    cy = intrinsics[..., 1, 2][..., None, None]
+    x = (u - cx) * depth / fx
+    y = (v - cy) * depth / fy
+    return torch.stack((x, y, depth), dim=-1)
 
     
 class MoGeModel(nn.Module):
@@ -263,7 +288,7 @@ class MoGeModel(nn.Module):
                         focal = focal[None].expand(points.shape[0])
                     _, shift = recover_focal_shift(points, mask_binary, focal=focal)
                 fx, fy = focal / 2 * (1 + aspect_ratio ** 2) ** 0.5 / aspect_ratio, focal / 2 * (1 + aspect_ratio ** 2) ** 0.5 
-                intrinsics = utils3d.pt.intrinsics_from_focal_center(fx, fy, torch.tensor(0.5, device=points.device, dtype=points.dtype), torch.tensor(0.5, device=points.device, dtype=points.dtype))
+                intrinsics = _intrinsics_from_focal_center(fx, fy, torch.tensor(0.5, device=points.device, dtype=points.dtype), torch.tensor(0.5, device=points.device, dtype=points.dtype))
                 points[..., 2] += shift[..., None, None]
                 if mask_binary is not None:
                     mask_binary &= points[..., 2] > 0        # in case depth is contains negative values (which should never happen in practice)
@@ -273,7 +298,7 @@ class MoGeModel(nn.Module):
 
             # If projection constraint is forced, recompute the point map using the actual depth map & intrinsics
             if force_projection and depth is not None:
-                points = utils3d.pt.depth_map_to_point_map(depth, intrinsics=intrinsics)
+                points = _depth_map_to_point_map(depth, intrinsics=intrinsics)
 
             # Apply metric scale
             if metric_scale is not None:
